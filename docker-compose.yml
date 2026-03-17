@@ -1,0 +1,39 @@
+version: "3.9"
+
+services:
+  # ── Python FastAPI backend ───────────────────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: vcn-backend
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app                     # live-reload in dev
+      - index_store:/app/index_store       # persist FAISS indexes
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - EMBEDDING_MODEL=all-MiniLM-L6-v2
+      - INDEX_DIR=/app/index_store
+      - OCR_BACKEND=easyocr
+      - CHUNK_SIZE=300
+      - TOP_K=8
+    restart: unless-stopped
+
+  # ── React frontend ───────────────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: vcn-frontend
+    ports:
+      - "3000:3000"
+    environment:
+      - REACT_APP_API_URL=http://localhost:8000
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+volumes:
+  index_store:
