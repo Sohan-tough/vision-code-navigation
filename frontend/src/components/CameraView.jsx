@@ -16,7 +16,7 @@
  *   3. ResultPanel slides up with code explanation.
  */
 
-import React, { useState, useRef, useEffect, useCallback } from "react";
+import { useState, useRef, useEffect, useCallback } from "react";
 import { useCamera } from "../hooks/useCamera";
 import OcrOverlay from "./OcrOverlay";
 import ResultPanel from "./ResultPanel";
@@ -28,14 +28,15 @@ export default function CameraView({ indexId, repoName, onBack }) {
 
   const containerRef = useRef(null);
   const [videoDims, setVideoDims] = useState({ w: 0, h: 0 });
-  const [ocrRegions, setOcrRegions] = useState([]);
+  const [components, setComponents] = useState([]);
   const [tapRipple, setTapRipple] = useState(null);
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
   const [query, setQuery] = useState("");
-  const [statusMsg, setStatusMsg] = useState("Starting real-time OCR detection...");
+  const [statusMsg, setStatusMsg] = useState("Starting real-time component detection...");
   const [mode, setMode] = useState("idle"); // "idle" | "ocr-ready" | "loading"
   const [isAutoOcrActive, setIsAutoOcrActive] = useState(false);
+  const processingRef = useRef(false);
 
   // Start camera on mount
   useEffect(() => {
@@ -59,28 +60,37 @@ export default function CameraView({ indexId, repoName, onBack }) {
     if (!isStreaming || !isAutoOcrActive) return;
 
     const runAutoOcr = async () => {
-      const frame = captureFrame();
-      if (!frame) return;
+      if (processingRef.current) return; // Skip if busy
+      processingRef.current = true;
       
-      const { data, error: err } = await analyseFrame(frame);
-      if (err) {
-        console.error("Auto OCR error:", err);
-        return;
+      try {
+        const frame = captureFrame();
+        if (!frame) return;
+      
+        const { data, error: err } = await analyseFrame(frame);
+        if (err) {
+          console.error("Auto OCR error:", err);
+          return;
+        }
+        
+        setComponents(data.components || []);
+        setMode("ocr-ready");
+        
+        const count = data.components?.length || 0;
+        setStatusMsg(
+          count === 0
+            ? "Scanning for UI elements..."
+            : `Detected ${count} UI elements — tap any colored box`
+        );
+      } finally {
+        processingRef.current = false;
       }
-      
-      setOcrRegions(data.regions || []);
-      setMode("ocr-ready");
-      setStatusMsg(
-        data.regions?.length
-          ? `Detected ${data.regions.length} UI elements - tap any green box`
-          : "No text detected - move camera to find UI elements"
-      );
     };
 
     // Start auto OCR after a brief delay to let camera stabilize
     const startDelay = setTimeout(() => {
       runAutoOcr(); // Run immediately
-      const interval = setInterval(runAutoOcr, 1500); // Then every 1.5 seconds
+      const interval = setInterval(runAutoOcr, 2500); // Then every 2.5 seconds (Tesseract is heavier)
       
       return () => clearInterval(interval);
     }, 1000);
@@ -94,7 +104,7 @@ export default function CameraView({ indexId, repoName, onBack }) {
   useEffect(() => {
     if (isStreaming && !isAutoOcrActive) {
       setIsAutoOcrActive(true);
-      setStatusMsg("Real-time OCR active - point camera at UI elements");
+      setStatusMsg("Real-time component detection active - point camera at UI elements");
     }
   }, [isStreaming, isAutoOcrActive]);
 
@@ -107,20 +117,21 @@ export default function CameraView({ indexId, repoName, onBack }) {
     const { data, error: err } = await analyseFrame(frame);
     setLoading(false);
     if (err) return setStatusMsg(`OCR error: ${err}`);
-    setOcrRegions(data.regions || []);
+    setComponents(data.components || []);
     setMode("ocr-ready");
+    const count = data.components?.length || 0;
     setStatusMsg(
-      data.regions?.length
-        ? `Found ${data.regions.length} text regions — now tap an element`
-        : "No text detected — try better lighting"
+      count > 0
+        ? `Found ${count} UI components — now tap a colored box`
+        : "No components detected — try better lighting"
     );
   }, [captureFrame]);
 
-  // ── Region tap handler (when clicking directly on bounding box) ──────────
-  const handleRegionTap = useCallback(
-    async (region) => {
+  // ── Component tap handler (when clicking directly on bounding box) ──────────
+  const handleComponentTap = useCallback(
+    async (component) => {
       if (mode !== "ocr-ready") {
-        setStatusMsg("Wait for OCR detection to complete.");
+        setStatusMsg("Wait for component detection to complete.");
         return;
       }
 
@@ -129,12 +140,12 @@ export default function CameraView({ indexId, repoName, onBack }) {
 
       setLoading(true);
       setMode("loading");
-      setStatusMsg(`Analyzing "${region.text}"...`);
+      setStatusMsg(`Analyzing "${component.text}"...`);
 
       const { data, error: err } = await queryVision({
         imageBase64: frame,
-        tapX: region.x, // Use region center coordinates
-        tapY: region.y,
+        tapX: component.x, // Use component center coordinates
+        tapY: component.y,
         indexId,
       });
 
@@ -154,8 +165,8 @@ export default function CameraView({ indexId, repoName, onBack }) {
   // ── Tap handler (fallback for video taps) ─────────────────────────────
   const handleVideoTap = useCallback(
     async (e) => {
-      if (mode !== "ocr-ready" || ocrRegions.length === 0) {
-        setStatusMsg("Wait for OCR detection, then tap a green box.");
+      if (mode !== "ocr-ready" || components.length === 0) {
+        setStatusMsg("Wait for component detection, then tap a colored box.");
         return;
       }
 
@@ -166,18 +177,18 @@ export default function CameraView({ indexId, repoName, onBack }) {
       const tapY = rawY / rect.height;
 
       // Check if tap is within any bounding box
-      const tappedRegion = ocrRegions.find(region => {
-        const boxLeft = (region.x - region.width / 2);
-        const boxRight = (region.x + region.width / 2);
-        const boxTop = (region.y - region.height / 2);
-        const boxBottom = (region.y + region.height / 2);
+      const tappedComponent = components.find(component => {
+        const boxLeft = (component.x - component.width / 2);
+        const boxRight = (component.x + component.width / 2);
+        const boxTop = (component.y - component.height / 2);
+        const boxBottom = (component.y + component.height / 2);
         
         return tapX >= boxLeft && tapX <= boxRight && 
                tapY >= boxTop && tapY <= boxBottom;
       });
 
-      if (!tappedRegion) {
-        setStatusMsg("Tap directly on a green box to analyze that UI element.");
+      if (!tappedComponent) {
+        setStatusMsg("Tap directly on a colored box to analyze that UI element.");
         return;
       }
 
@@ -190,7 +201,7 @@ export default function CameraView({ indexId, repoName, onBack }) {
 
       setLoading(true);
       setMode("loading");
-      setStatusMsg(`Analyzing "${tappedRegion.text}"...`);
+      setStatusMsg(`Analyzing "${tappedComponent.text}"...`);
 
       const { data, error: err } = await queryVision({
         imageBase64: frame,
@@ -209,7 +220,7 @@ export default function CameraView({ indexId, repoName, onBack }) {
       setResult(data.result);
       setStatusMsg("Code located! ✓");
     },
-    [mode, ocrRegions, videoRef, captureFrame, indexId]
+    [mode, components, videoRef, captureFrame, indexId]
   );
 
   return (
@@ -239,13 +250,10 @@ export default function CameraView({ indexId, repoName, onBack }) {
 
         {/* OCR overlay */}
         <OcrOverlay 
-          regions={ocrRegions} 
+          components={components} 
           videoW={videoDims.w} 
           videoH={videoDims.h}
-          onRegionTap={(region) => {
-            // Handle region tap directly
-            handleRegionTap(region);
-          }}
+          onComponentTap={handleComponentTap}
         />
 
         {/* Tap ripple */}

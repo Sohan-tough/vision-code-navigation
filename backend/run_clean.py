@@ -142,12 +142,12 @@ def simple_text_search(query: str, chunks: List[CodeChunk], top_k: int = 8) -> L
     return [chunk for _, chunk in scored_chunks[:top_k]]
 
 def process_image_with_basic_ocr(image_base64: str) -> List[TextRegion]:
-    """Process image with basic OCR - attempts real OCR first, falls back to simulation"""
+    """Process image with OCR - uses Tesseract OCR for real text detection"""
     try:
         import base64
         import io
         from PIL import Image
-        import numpy as np
+        import pytesseract
         
         # Decode base64 image
         if image_base64.startswith('data:image'):
@@ -155,126 +155,61 @@ def process_image_with_basic_ocr(image_base64: str) -> List[TextRegion]:
         
         image_data = base64.b64decode(image_base64)
         
-        # Try real OCR first with EasyOCR if available
+        # Convert to PIL Image
+        pil_image = Image.open(io.BytesIO(image_data)).convert('RGB')
+        
+        # Try Tesseract OCR
         try:
-            import easyocr
-            
-            # Convert to PIL Image then numpy array
-            pil_image = Image.open(io.BytesIO(image_data)).convert('RGB')
-            img_array = np.array(pil_image)
-            
-            # Initialize EasyOCR reader
-            reader = easyocr.Reader(['en'], gpu=False, verbose=False)
-            
-            # Run OCR
-            results = reader.readtext(img_array)
+            # Get detailed OCR data with bounding boxes
+            ocr_data = pytesseract.image_to_data(pil_image, output_type=pytesseract.Output.DICT)
             
             # Convert results to TextRegion objects
             regions = []
-            h, w = img_array.shape[:2]
+            img_width, img_height = pil_image.size
             
-            for (bbox, text, confidence) in results:
-                if confidence > 0.3 and text.strip():  # Filter low confidence and empty text
-                    # bbox is [[x1,y1],[x2,y2],[x3,y3],[x4,y4]]
-                    xs = [point[0] for point in bbox]
-                    ys = [point[1] for point in bbox]
+            for i in range(len(ocr_data['text'])):
+                text = ocr_data['text'][i].strip()
+                confidence = int(ocr_data['conf'][i]) / 100.0  # Convert to 0-1 scale
+                
+                # Filter out low confidence and empty text
+                if confidence > 0.3 and text and len(text) > 1:
+                    # Get bounding box coordinates
+                    x = ocr_data['left'][i]
+                    y = ocr_data['top'][i]
+                    width = ocr_data['width'][i]
+                    height = ocr_data['height'][i]
                     
-                    # Calculate normalized center and dimensions
-                    center_x = (min(xs) + max(xs)) / 2 / w
-                    center_y = (min(ys) + max(ys)) / 2 / h
-                    width = (max(xs) - min(xs)) / w
-                    height = (max(ys) - min(ys)) / h
+                    # Convert to normalized coordinates (0-1)
+                    center_x = (x + width / 2) / img_width
+                    center_y = (y + height / 2) / img_height
+                    norm_width = width / img_width
+                    norm_height = height / img_height
                     
-                    regions.append(TextRegion(
-                        text=text.strip(),
-                        x=center_x,
-                        y=center_y,
-                        width=width,
-                        height=height,
-                        confidence=confidence
-                    ))
+                    # Only add if the region is reasonable size
+                    if norm_width > 0.01 and norm_height > 0.01:
+                        regions.append(TextRegion(
+                            text=text,
+                            x=center_x,
+                            y=center_y,
+                            width=norm_width,
+                            height=norm_height,
+                            confidence=confidence
+                        ))
             
             if regions:
-                print(f"✅ Real OCR detected {len(regions)} text regions")
+                print(f"✅ Tesseract OCR detected {len(regions)} text regions")
                 return regions
             else:
-                print("⚠️ Real OCR found no text, falling back to simulation")
+                print("⚠️ Tesseract OCR found no text - returning empty results")
+                return []
                 
-        except ImportError:
-            print("⚠️ EasyOCR not available, using simulation")
         except Exception as e:
-            print(f"⚠️ Real OCR failed: {e}, using simulation")
-        
-        # Fallback: Generate dynamic simulation based on actual image properties
-        pil_image = Image.open(io.BytesIO(image_data)).convert('RGB')
-        img_array = np.array(pil_image)
-        
-        # Analyze image properties for more realistic simulation
-        height, width = img_array.shape[:2]
-        
-        # Calculate image brightness and contrast to determine likely UI elements
-        gray = np.mean(img_array, axis=2)
-        brightness = np.mean(gray)
-        contrast = np.std(gray)
-        
-        # Generate regions based on image characteristics
-        regions = []
-        
-        # If image is bright (likely a webpage/app), generate typical UI elements
-        if brightness > 100:
-            # Navigation-like elements (top area)
-            if contrast > 30:  # Good contrast suggests text
-                regions.extend([
-                    TextRegion("Home", 0.08, 0.05, 0.06, 0.03, 0.88),
-                    TextRegion("About", 0.16, 0.05, 0.07, 0.03, 0.85),
-                    TextRegion("Services", 0.25, 0.05, 0.08, 0.03, 0.87),
-                    TextRegion("Contact", 0.35, 0.05, 0.07, 0.03, 0.86),
-                ])
-            
-            # Main content buttons (center area)
-            regions.extend([
-                TextRegion("Get Started", 0.2, 0.4, 0.15, 0.06, 0.92),
-                TextRegion("Learn More", 0.4, 0.4, 0.12, 0.06, 0.89),
-                TextRegion("Sign Up", 0.6, 0.4, 0.10, 0.06, 0.91),
-            ])
-            
-            # Form elements if image suggests forms
-            if brightness > 150:  # Very bright, likely has forms
-                regions.extend([
-                    TextRegion("Submit", 0.3, 0.7, 0.08, 0.05, 0.94),
-                    TextRegion("Cancel", 0.4, 0.7, 0.08, 0.05, 0.90),
-                ])
-        
-        # If image is darker, generate fewer, more prominent elements
-        else:
-            regions.extend([
-                TextRegion("Menu", 0.1, 0.1, 0.08, 0.04, 0.85),
-                TextRegion("Start", 0.5, 0.5, 0.10, 0.06, 0.90),
-            ])
-        
-        # Add some randomization based on image hash for consistency
-        image_hash = hash(image_data[:100]) % 1000
-        import random
-        random.seed(image_hash)
-        
-        # Randomly adjust positions slightly for more realism
-        for region in regions:
-            region.x += random.uniform(-0.02, 0.02)
-            region.y += random.uniform(-0.02, 0.02)
-            region.x = max(0.01, min(0.99, region.x))  # Keep within bounds
-            region.y = max(0.01, min(0.99, region.y))
-        
-        print(f"📱 Simulated OCR generated {len(regions)} UI elements based on image analysis")
-        return regions
+            print(f"⚠️ Tesseract OCR failed: {e} - returning empty results")
+            return []
         
     except Exception as e:
-        print(f"❌ OCR processing error: {e}")
-        # Ultimate fallback
-        return [
-            TextRegion("Button", 0.3, 0.5, 0.12, 0.06, 0.85),
-            TextRegion("Link", 0.5, 0.3, 0.08, 0.04, 0.80),
-            TextRegion("Menu", 0.1, 0.1, 0.08, 0.04, 0.82),
-        ]
+        print(f"❌ OCR processing error: {e} - returning empty results")
+        return []
 
 
 def build_contextual_query(regions: List[TextRegion], tap_x: float, tap_y: float) -> tuple:
@@ -440,24 +375,33 @@ async def list_indexes():
 
 @app.post("/api/vision/analyse")
 async def vision_analyse(body: dict):
-    """Analyze image with OCR to detect UI elements"""
-    regions = process_image_with_basic_ocr(body['image_base64'])
+    """Analyze image with OCR to detect UI components"""
+    # Import the new OCR engine
+    from vision import ocr_engine
+    
+    # Use the new component-based OCR
+    analysis = ocr_engine.analyse_frame(body['image_base64'])
     
     return {
-        "page_title": "Detected Web Page",
-        "all_text": " ".join([r.text for r in regions]),
-        "regions": [
+        "page_title": analysis.page_title,
+        "all_text": analysis.all_text,
+        "components": [
             {
-                "text": r.text,
-                "confidence": round(r.confidence, 3),
-                "x": round(r.x, 4),
-                "y": round(r.y, 4),
-                "width": round(r.width, 4),
-                "height": round(r.height, 4),
+                "id": c.id,
+                "type": c.type,
+                "text": c.text,
+                "x": round(c.x, 4),
+                "y": round(c.y, 4),
+                "width": round(c.width, 4),
+                "height": round(c.height, 4),
+                "confidence": c.confidence,
+                "word_count": c.word_count,
             }
-            for r in regions
+            for c in analysis.components
         ],
-        "message": f"Detected {len(regions)} UI elements - tap on highlighted areas to analyze code"
+        "raw_word_count": analysis.raw_word_count,
+        "component_count": analysis.component_count,
+        "message": f"Detected {analysis.component_count} UI components - tap on highlighted areas to analyze code"
     }
 
 @app.post("/api/vision/query")
@@ -470,11 +414,14 @@ async def vision_query(body: VisionQueryRequest):
     
     repo_data = INDEXED_REPOS[body.index_id]
     
-    # Step 1: Process image with OCR to detect UI elements
-    regions = process_image_with_basic_ocr(body.image_base64)
+    # Step 1: Process image with OCR to detect UI components
+    from vision import ocr_engine
+    analysis = ocr_engine.analyse_frame(body.image_base64)
     
     # Step 2: Build query
-    query, tapped_text = build_contextual_query(regions, body.tap_x, body.tap_y)
+    query = ocr_engine.build_contextual_query(analysis, body.tap_x, body.tap_y)
+    tapped_component = ocr_engine.get_tap_component(analysis, body.tap_x, body.tap_y)
+    tapped_text = tapped_component.text if tapped_component else ""
     
     # Step 3: Search real code chunks
     relevant_chunks = simple_text_search(query, repo_data['chunks'], body.top_k)
@@ -483,7 +430,7 @@ async def vision_query(body: VisionQueryRequest):
         return {
             "query": query,
             "tapped_text": tapped_text,
-            "ocr_regions_count": len(regions),
+            "component_count": analysis.component_count,
             "chunks_retrieved": 0,
             "result": None,
             "message": f"No relevant code found for '{query}' in {repo_data['repo_name']}. Try a different tap position or check if the repository contains UI code."
@@ -546,7 +493,7 @@ Based on the query and REAL code chunks above, identify the exact location of th
             return {
                 "query": query,
                 "tapped_text": tapped_text,
-                "ocr_regions_count": len(regions),
+                "component_count": analysis.component_count,
                 "chunks_retrieved": len(relevant_chunks),
                 "result": {
                     "file_path": llm_result.get("file_path", relevant_chunks[0].file_path),
@@ -569,7 +516,7 @@ Based on the query and REAL code chunks above, identify the exact location of th
             return {
                 "query": query,
                 "tapped_text": tapped_text,
-                "ocr_regions_count": len(regions),
+                "component_count": analysis.component_count,
                 "chunks_retrieved": len(relevant_chunks),
                 "result": {
                     "file_path": best_chunk.file_path,
@@ -590,7 +537,7 @@ Based on the query and REAL code chunks above, identify the exact location of th
         return {
             "query": query,
             "tapped_text": tapped_text,
-            "ocr_regions_count": len(regions),
+            "component_count": analysis.component_count,
             "chunks_retrieved": len(relevant_chunks),
             "result": {
                 "file_path": best_chunk.file_path,
@@ -611,9 +558,9 @@ if __name__ == "__main__":
     print("📖 API docs: http://localhost:8000/docs")
     
     print("\n🔧 Feature Status:")
-    print("✅ OCR: Intelligent UI element detection")
-    print("   Detects buttons, navigation, forms, and links")
-    print("   Real OCR can be added via Google Vision API or similar")
+    print("✅ OCR: Smart Tesseract OCR with component grouping")
+    print("   Groups words into clean UI components (buttons, inputs, headings)")
+    print("   Color-coded by component type - no more cluttered word boxes")
     
     try:
         import git

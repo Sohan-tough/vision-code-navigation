@@ -173,24 +173,29 @@ async def delete_index(index_id: str):
 async def vision_analyse(body: VisionAnalyseRequest):
     """
     Run OCR on a single frame.
-    Returns all detected text regions (useful for the frontend overlay).
+    Returns grouped UI components instead of raw text regions.
     """
     try:
         analysis = ocr_engine.analyse_frame(body.image_base64)
         return {
             "page_title": analysis.page_title,
             "all_text": analysis.all_text,
-            "regions": [
+            "components": [
                 {
-                    "text": r.text,
-                    "confidence": round(r.confidence, 3),
-                    "x": round(r.x, 4),
-                    "y": round(r.y, 4),
-                    "width": round(r.width, 4),
-                    "height": round(r.height, 4),
+                    "id": c.id,
+                    "type": c.type,
+                    "text": c.text,
+                    "x": round(c.x, 4),
+                    "y": round(c.y, 4),
+                    "width": round(c.width, 4),
+                    "height": round(c.height, 4),
+                    "confidence": c.confidence,
+                    "word_count": c.word_count,
                 }
-                for r in analysis.regions
+                for c in analysis.components
             ],
+            "raw_word_count": analysis.raw_word_count,
+            "component_count": analysis.component_count,
         }
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
@@ -214,14 +219,14 @@ async def vision_query(body: VisionQueryRequest):
         query = ocr_engine.build_contextual_query(
             analysis, body.tap_x, body.tap_y
         )
-        tapped_region = ocr_engine.get_tap_region(analysis, body.tap_x, body.tap_y)
+        tapped_component = ocr_engine.get_tap_component(analysis, body.tap_x, body.tap_y)
 
         # ── Step 3: Vector search ──────────────────────────────────────
         chunks = repo_agent.search(query, body.index_id, top_k=body.top_k)
         if not chunks:
             return JSONResponse(status_code=200, content={
                 "query": query,
-                "tapped_text": tapped_region.text if tapped_region else "",
+                "tapped_text": tapped_component.text if tapped_component else "",
                 "result": None,
                 "message": "No relevant code found. Try tapping closer to a UI element.",
             })
@@ -236,8 +241,8 @@ async def vision_query(body: VisionQueryRequest):
         return {
             "query": query,
             "page_title": analysis.page_title,
-            "tapped_text": tapped_region.text if tapped_region else "",
-            "ocr_regions_count": len(analysis.regions),
+            "tapped_text": tapped_component.text if tapped_component else "",
+            "component_count": analysis.component_count,
             "chunks_retrieved": len(chunks),
             "result": {
                 "file_path": explanation.file_path,

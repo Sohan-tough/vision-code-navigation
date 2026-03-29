@@ -1,20 +1,65 @@
 /**
  * components/OcrOverlay.jsx
  * ──────────────────────────
- * Renders clickable bounding boxes over detected OCR text regions.
- * Positioned absolutely on top of the camera <video> element.
+ * Renders clickable bounding boxes over detected UI components.
+ * Each component type has distinct styling and behavior.
  *
  * Props:
- *   regions   – array of { text, x, y, width, height } (all normalised 0-1)
- *   videoW    – rendered width of the video element in px
- *   videoH    – rendered height of the video element in px
- *   onRegionTap – callback when a region is tapped
+ *   components – array of { id, type, text, x, y, width, height, confidence } (all normalised 0-1)
+ *   videoW     – rendered width of the video element in px
+ *   videoH     – rendered height of the video element in px
+ *   onComponentTap – callback when a component is tapped
  */
 
 import React from "react";
 
-export default function OcrOverlay({ regions = [], videoW, videoH, onRegionTap }) {
-  if (!videoW || !videoH || regions.length === 0) return null;
+const COMPONENT_STYLES = {
+  BUTTON: {
+    border: '2.5px solid #00E5FF',
+    background: 'rgba(0, 229, 255, 0.10)',
+    labelColor: '#00E5FF',
+    labelBg: 'rgba(0, 229, 255, 0.20)',
+    clickable: true,
+  },
+  INPUT: {
+    border: '2px solid #B388FF',
+    background: 'rgba(179, 136, 255, 0.08)',
+    labelColor: '#B388FF',
+    labelBg: 'rgba(179, 136, 255, 0.20)',
+    clickable: true,
+  },
+  HEADING: {
+    border: '2px solid #69F0AE',
+    background: 'rgba(105, 240, 174, 0.06)',
+    labelColor: '#69F0AE',
+    labelBg: 'rgba(105, 240, 174, 0.20)',
+    clickable: true,
+  },
+  NAV_LINK: {
+    border: '1.5px solid #FFD740',
+    background: 'rgba(255, 215, 64, 0.07)',
+    labelColor: '#FFD740',
+    labelBg: 'rgba(255, 215, 64, 0.20)',
+    clickable: true,
+  },
+  LABEL: {
+    border: '1px dashed rgba(255,255,255,0.25)',
+    background: 'transparent',
+    labelColor: null,
+    labelBg: null,
+    clickable: false,
+  },
+  TEXT: {
+    border: '1px dashed rgba(255,255,255,0.15)',
+    background: 'transparent',
+    labelColor: null,
+    labelBg: null,
+    clickable: false,
+  },
+};
+
+export default function OcrOverlay({ components = [], videoW, videoH, onComponentTap }) {
+  if (!videoW || !videoH || components.length === 0) return null;
 
   return (
     <div
@@ -27,67 +72,84 @@ export default function OcrOverlay({ regions = [], videoW, videoH, onRegionTap }
         zIndex: 10,
       }}
     >
-      {regions.map((r, i) => {
+      {components.map((comp) => {
+        const style = COMPONENT_STYLES[comp.type] || COMPONENT_STYLES.TEXT;
+        
         // Calculate pixel positions from normalized coordinates
-        const px = Math.max(0, (r.x - r.width / 2) * videoW);
-        const py = Math.max(0, (r.y - r.height / 2) * videoH);
-        const pw = Math.min(videoW - px, r.width * videoW);
-        const ph = Math.min(videoH - py, r.height * videoH);
+        const px = Math.max(0, (comp.x - comp.width / 2) * videoW);
+        const py = Math.max(0, (comp.y - comp.height / 2) * videoH);
+        const pw = Math.min(videoW - px, comp.width * videoW);
+        const ph = Math.min(videoH - py, comp.height * videoH);
         
         return (
           <div
-            key={i}
+            key={comp.id}
             style={{
               position: "absolute",
               left: px,
               top: py,
               width: pw,
               height: ph,
-              border: "2px solid rgba(0, 255, 180, 0.8)",
-              borderRadius: 4,
-              background: "rgba(0, 255, 180, 0.1)",
+              border: style.border,
+              background: style.background,
+              borderRadius: 6,
               boxSizing: "border-box",
-              pointerEvents: "auto", // Make this box clickable
-              cursor: "pointer",
-              transition: "all 0.2s ease",
+              cursor: style.clickable ? 'pointer' : 'default',
+              pointerEvents: style.clickable ? "auto" : "none",
+              transition: 'transform 0.15s',
             }}
-            onClick={(e) => {
+            onClick={style.clickable ? (e) => {
               e.stopPropagation();
-              if (onRegionTap) {
-                onRegionTap(r, i);
+              if (onComponentTap) {
+                onComponentTap(comp);
               }
-            }}
-            onMouseDown={(e) => {
-              // Add visual feedback on tap
-              e.currentTarget.style.background = "rgba(0, 255, 180, 0.25)";
-              e.currentTarget.style.borderColor = "rgba(0, 255, 180, 1)";
-            }}
-            onMouseUp={(e) => {
-              e.currentTarget.style.background = "rgba(0, 255, 180, 0.1)";
-              e.currentTarget.style.borderColor = "rgba(0, 255, 180, 0.8)";
-            }}
+            } : undefined}
+            onMouseDown={style.clickable ? (e) => {
+              e.currentTarget.style.transform = 'scale(0.98)';
+            } : undefined}
+            onMouseUp={style.clickable ? (e) => {
+              e.currentTarget.style.transform = 'scale(1)';
+            } : undefined}
           >
-            <span
-              style={{
-                position: "absolute",
-                top: -20,
+            {/* Label badge — only for clickable types */}
+            {style.clickable && style.labelColor && (
+              <div style={{
+                position: 'absolute',
+                top: -22,
                 left: 0,
-                fontSize: 11,
+                background: style.labelBg,
+                color: style.labelColor,
+                fontSize: 10,
                 fontWeight: 600,
-                background: "rgba(0,0,0,0.8)",
-                color: "#00ffb4",
-                padding: "2px 6px",
-                borderRadius: 4,
-                whiteSpace: "nowrap",
-                maxWidth: Math.max(120, pw),
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                pointerEvents: "none",
-                boxShadow: "0 2px 4px rgba(0,0,0,0.3)",
-              }}
-            >
-              {r.text} ({Math.round(r.confidence * 100)}%)
-            </span>
+                padding: '2px 7px',
+                borderRadius: 10,
+                whiteSpace: 'nowrap',
+                maxWidth: 160,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                letterSpacing: '0.03em',
+                pointerEvents: 'none',
+                boxShadow: '0 2px 4px rgba(0,0,0,0.3)',
+              }}>
+                {comp.text.length > 22 ? comp.text.slice(0, 22) + '…' : comp.text}
+              </div>
+            )}
+
+            {/* Type chip — bottom right corner */}
+            {style.clickable && (
+              <div style={{
+                position: 'absolute',
+                bottom: -18,
+                right: 0,
+                color: style.labelColor,
+                fontSize: 9,
+                opacity: 0.7,
+                letterSpacing: '0.08em',
+                pointerEvents: 'none',
+              }}>
+                {comp.type}
+              </div>
+            )}
           </div>
         );
       })}
