@@ -6,6 +6,7 @@
 import React, { useState } from "react";
 import RepoSetup from "./components/RepoSetup";
 import CameraView from "./components/CameraView";
+import CameraDebug from "./components/CameraDebug";
 
 // Global styles injected once
 const GLOBAL_CSS = `
@@ -30,10 +31,23 @@ export default function App() {
   const [activeIndex, setActiveIndex] = useState(null);
   const [repoName, setRepoName] = useState("");
 
+  // Check if debug mode is requested via URL
+  const isDebugMode = window.location.search.includes('debug=camera');
+
   function handleReady(indexId, name) {
     setActiveIndex(indexId);
     setRepoName(name || indexId);
     setScreen("camera");
+  }
+
+  // Show debug component if requested
+  if (isDebugMode) {
+    return (
+      <>
+        <style>{GLOBAL_CSS}</style>
+        <CameraDebug />
+      </>
+    );
   }
 
   return (

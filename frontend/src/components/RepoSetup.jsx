@@ -17,6 +17,40 @@ export default function RepoSetup({ onReady }) {
   const [message, setMessage] = useState(null);
   const [indexes, setIndexes] = useState([]);
 
+  // Add scrollbar styles for mobile
+  useEffect(() => {
+    const style = document.createElement('style');
+    style.textContent = `
+      .index-list-scroll {
+        -webkit-overflow-scrolling: touch;
+        scroll-behavior: smooth;
+      }
+      .index-list-scroll::-webkit-scrollbar {
+        width: 6px;
+      }
+      .index-list-scroll::-webkit-scrollbar-track {
+        background: rgba(255,255,255,0.05);
+        border-radius: 3px;
+      }
+      .index-list-scroll::-webkit-scrollbar-thumb {
+        background: rgba(0,229,255,0.3);
+        border-radius: 3px;
+      }
+      .index-list-scroll::-webkit-scrollbar-thumb:hover {
+        background: rgba(0,229,255,0.5);
+      }
+      /* Mobile-specific improvements */
+      @media (max-width: 768px) {
+        .index-list-scroll {
+          max-height: 60vh !important;
+          min-height: 250px !important;
+        }
+      }
+    `;
+    document.head.appendChild(style);
+    return () => document.head.removeChild(style);
+  }, []);
+
   useEffect(() => {
     listIndexes().then(({ data }) => {
       if (data?.indexes) setIndexes(data.indexes);
@@ -117,7 +151,7 @@ export default function RepoSetup({ onReady }) {
 
         {/* Existing indexes */}
         {indexes.length > 0 && (
-          <div style={s.indexList}>
+          <div style={s.indexList} className="index-list-scroll">
             <p style={s.indexTitle}>Available indexes</p>
             {indexes.map((idx) => (
               <button
@@ -178,7 +212,22 @@ const s = {
     color: "#fff", fontWeight: 700, fontSize: 15, cursor: "pointer",
   },
   msg: { marginTop: 10, padding: "10px 14px", borderRadius: 10, fontSize: 13, color: "#fff" },
-  indexList: { marginTop: 20, borderTop: "1px solid rgba(255,255,255,0.06)", paddingTop: 16 },
+  indexList: { 
+    marginTop: 20, 
+    borderTop: "1px solid rgba(255,255,255,0.06)", 
+    paddingTop: 16,
+    maxHeight: "50vh",
+    minHeight: "200px",
+    overflowY: "auto",
+    overflowX: "hidden",
+    WebkitOverflowScrolling: "touch", // Smooth scrolling on iOS
+    scrollbarWidth: "thin",
+    scrollbarColor: "rgba(0,229,255,0.3) transparent",
+    // Better mobile scrolling
+    touchAction: "pan-y",
+    // Ensure scrollable area is properly sized
+    position: "relative"
+  },
   indexTitle: { margin: "0 0 10px", fontSize: 11, color: "#546e7a", textTransform: "uppercase", letterSpacing: "0.1em" },
   indexBtn: {
     width: "100%", display: "flex", flexDirection: "column", alignItems: "flex-start",

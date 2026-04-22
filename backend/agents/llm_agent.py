@@ -21,6 +21,17 @@ from typing import Any
 from config import settings
 from agents.repo_agent import ChunkRecord
 
+# Debug function to check API key loading
+def debug_api_key():
+    """Debug function to check if API key is loaded correctly"""
+    key = settings.openai_api_key
+    if key:
+        print(f"[llm_agent] API key loaded: {key[:10]}...{key[-4:]} (length: {len(key)})")
+        return True
+    else:
+        print("[llm_agent] No API key found in settings")
+        return False
+
 # ── Response model ─────────────────────────────────────────────────────────
 
 @dataclass
@@ -95,19 +106,23 @@ def explain_code(query: str, chunks: list[ChunkRecord]) -> CodeExplanation:
     Main entry point called by the API.
     Falls back to a stub response if no API key is configured (useful for demos).
     """
+    # Debug: Check if API key is loaded
+    debug_api_key()
+    
     if not settings.openai_api_key:
         return _stub_response(query, chunks)
 
-    try:
-        from openai import OpenAI
-        # Use Groq (free) instead of OpenAI
-        client = OpenAI(
-            base_url="https://api.groq.com/openai/v1",
-            api_key=settings.openai_api_key  # Will contain Groq API key
-        )
+    from openai import OpenAI
+    # Define client OUTSIDE try block so it is accessible
+    # in except block for fallback model call
+    client = OpenAI(
+        base_url="https://api.groq.com/openai/v1",
+        api_key=settings.openai_api_key
+    )
 
+    try:
         response = client.chat.completions.create(
-            model="llama-3.1-70b-versatile",  # Free Groq model
+            model="llama-3.3-70b-versatile",
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": _build_user_message(query, chunks)},
@@ -122,7 +137,28 @@ def explain_code(query: str, chunks: list[ChunkRecord]) -> CodeExplanation:
         return _parse_response(data, chunks)
 
     except Exception as exc:
-        # Degrade gracefully so the frontend still gets something useful
+        error_msg = str(exc).lower()
+        if "rate limit" in error_msg or "quota" in error_msg:
+            print(f"[llm_agent] Rate limit hit, trying fallback: {exc}")
+            try:
+                # client is now accessible here (defined outside try)
+                response = client.chat.completions.create(
+                    model="llama-3.1-8b-instant",
+                    messages=[
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": _build_user_message(query, chunks)},
+                    ],
+                    temperature=0.1,
+                    max_tokens=512,
+                    response_format={"type": "json_object"},
+                )
+                raw = response.choices[0].message.content or "{}"
+                data: dict[str, Any] = json.loads(raw)
+                return _parse_response(data, chunks)
+            except Exception as fallback_exc:
+                print(f"[llm_agent] Fallback failed: {fallback_exc}")
+                return _stub_response(query, chunks, error=f"Rate limit exceeded. Try again later.")
+        
         print(f"[llm_agent] LLM call failed: {exc}")
         return _stub_response(query, chunks, error=str(exc))
 

@@ -5,7 +5,16 @@
  * All functions return { data, error }.
  */
 
-const BASE = process.env.REACT_APP_API_URL || "";
+// Detect if we're running through ngrok and use appropriate backend URL
+const getBaseUrl = () => {
+  if (window.location.hostname.includes('ngrok-free.dev')) {
+    // When accessed through ngrok, use the network IP for backend
+    return "http://192.168.0.107:8000";
+  }
+  return process.env.REACT_APP_API_URL || "";
+};
+
+const BASE = getBaseUrl();
 
 async function post(path, body) {
   try {
@@ -15,7 +24,14 @@ async function post(path, body) {
       body: JSON.stringify(body),
     });
     const data = await res.json();
-    if (!res.ok) return { data: null, error: data.detail || "Request failed" };
+    if (!res.ok) {
+      // Handle FastAPI validation errors (422)
+      if (res.status === 422 && data.detail && Array.isArray(data.detail)) {
+        const errorMessages = data.detail.map(err => `${err.loc.join('.')}: ${err.msg}`);
+        return { data: null, error: errorMessages.join(', ') };
+      }
+      return { data: null, error: data.detail || "Request failed" };
+    }
     return { data, error: null };
   } catch (err) {
     return { data: null, error: err.message };
@@ -26,7 +42,14 @@ async function get(path) {
   try {
     const res = await fetch(`${BASE}${path}`);
     const data = await res.json();
-    if (!res.ok) return { data: null, error: data.detail || "Request failed" };
+    if (!res.ok) {
+      // Handle FastAPI validation errors (422)
+      if (res.status === 422 && data.detail && Array.isArray(data.detail)) {
+        const errorMessages = data.detail.map(err => `${err.loc.join('.')}: ${err.msg}`);
+        return { data: null, error: errorMessages.join(', ') };
+      }
+      return { data: null, error: data.detail || "Request failed" };
+    }
     return { data, error: null };
   } catch (err) {
     return { data: null, error: err.message };
@@ -50,7 +73,14 @@ export async function uploadRepo(file, indexId) {
   try {
     const res = await fetch(`${BASE}/api/index/upload`, { method: "POST", body: fd });
     const data = await res.json();
-    if (!res.ok) return { data: null, error: data.detail || "Upload failed" };
+    if (!res.ok) {
+      // Handle FastAPI validation errors (422)
+      if (res.status === 422 && data.detail && Array.isArray(data.detail)) {
+        const errorMessages = data.detail.map(err => `${err.loc.join('.')}: ${err.msg}`);
+        return { data: null, error: errorMessages.join(', ') };
+      }
+      return { data: null, error: data.detail || "Upload failed" };
+    }
     return { data, error: null };
   } catch (err) {
     return { data: null, error: err.message };
@@ -59,15 +89,21 @@ export async function uploadRepo(file, indexId) {
 
 // ── Vision endpoints ──────────────────────────────────────────────────────
 
-export async function analyseFrame(imageBase64) {
-  return post("/api/vision/analyse", { image_base64: imageBase64 });
-}
-
-export async function queryVision({ imageBase64, tapX, tapY, indexId, topK = 8 }) {
+export async function queryVision({
+  imageBase64,
+  boxX,
+  boxY,
+  boxWidth,
+  boxHeight,
+  indexId,
+  topK = 8,
+}) {
   return post("/api/vision/query", {
     image_base64: imageBase64,
-    tap_x: tapX,
-    tap_y: tapY,
+    box_x: boxX,
+    box_y: boxY,
+    box_width: boxWidth,
+    box_height: boxHeight,
     index_id: indexId,
     top_k: topK,
   });

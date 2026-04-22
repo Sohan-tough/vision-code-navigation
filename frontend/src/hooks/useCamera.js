@@ -25,6 +25,13 @@ export function useCamera() {
 
   const startCamera = useCallback(async () => {
     setError(null);
+    
+    // Check if getUserMedia is available
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setError("Camera not supported on this device/browser");
+      return;
+    }
+    
     try {
       const constraints = {
         video: {
@@ -34,15 +41,42 @@ export function useCamera() {
         },
         audio: false,
       };
+      
       const stream = await navigator.mediaDevices.getUserMedia(constraints);
       streamRef.current = stream;
+      
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
-        await videoRef.current.play();
+        
+        // Wait for video to be ready
+        await new Promise((resolve, reject) => {
+          videoRef.current.onloadedmetadata = () => {
+            videoRef.current.play()
+              .then(resolve)
+              .catch(reject);
+          };
+          videoRef.current.onerror = reject;
+        });
       }
+      
       setIsStreaming(true);
     } catch (err) {
-      setError(err.message || "Camera access denied.");
+      console.error("Camera error:", err);
+      let errorMessage = "Camera access failed";
+      
+      if (err.name === "NotAllowedError") {
+        errorMessage = "Camera permission denied. Please allow camera access.";
+      } else if (err.name === "NotFoundError") {
+        errorMessage = "No camera found on this device.";
+      } else if (err.name === "NotSupportedError") {
+        errorMessage = "Camera not supported on this browser.";
+      } else if (err.name === "NotReadableError") {
+        errorMessage = "Camera is being used by another app.";
+      } else if (err.message) {
+        errorMessage = err.message;
+      }
+      
+      setError(errorMessage);
     }
   }, []);
 

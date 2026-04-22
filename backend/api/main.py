@@ -12,6 +12,8 @@ DELETE /api/index/{index_id}    – remove an index
 
 POST /api/vision/analyse        – run OCR on a base-64 frame
 POST /api/vision/query          – full pipeline: frame + tap → code explanation
+POST /api/ocr/extract           – extract text from cropped image
+POST /api/search/text           – search repository using extracted text
 
 GET  /health                    – liveness probe
 """
@@ -19,20 +21,24 @@ GET  /health                    – liveness probe
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import os
 import shutil
 import tempfile
 import uuid
 import zipfile
+import json
+import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
+from PIL import Image
 
 # ── Local modules ──────────────────────────────────────────────────────────
 import sys
@@ -41,6 +47,18 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from config import settings
 from agents import repo_agent, llm_agent
 from vision import ocr_engine
+
+# ── Progress tracking ──────────────────────────────────────────────────────
+progress_store = {}  # {index_id: {"status": str, "progress": int, "message": str}}
+
+def update_progress(index_id: str, status: str, progress: int, message: str):
+    """Update progress for a specific indexing operation"""
+    progress_store[index_id] = {
+        "status": status,
+        "progress": progress,
+        "message": message,
+        "timestamp": time.time()
+    }
 
 app = FastAPI(
     title="Vision-Driven Code Navigation API",
@@ -66,16 +84,24 @@ class GitHubIndexRequest(BaseModel):
     index_id: str | None = None   # auto-generated if omitted
 
 
-class VisionAnalyseRequest(BaseModel):
-    image_base64: str             # data:image/jpeg;base64,... OR raw base64
-
-
 class VisionQueryRequest(BaseModel):
     image_base64: str
-    tap_x: float                  # normalised [0, 1]
-    tap_y: float
+    box_x: float        # normalised 0-1, top-left x
+    box_y: float        # normalised 0-1, top-left y
+    box_width: float    # normalised 0-1
+    box_height: float   # normalised 0-1
     index_id: str
-    top_k: int = settings.top_k
+    top_k: int = 8
+
+
+class TextSearchRequest(BaseModel):
+    extracted_text: str
+    index_id: str
+    top_k: int = 8
+
+
+class OCRRequest(BaseModel):
+    image_base64: str
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -91,18 +117,59 @@ async def health():
 # Index endpoints
 # ═══════════════════════════════════════════════════════════════════════════
 
+@app.get("/api/index/progress/{index_id}")
+async def get_indexing_progress(index_id: str):
+    """Server-Sent Events endpoint for real-time indexing progress"""
+    async def event_stream():
+        while True:
+            if index_id in progress_store:
+                progress_data = progress_store[index_id]
+                yield f"data: {json.dumps(progress_data)}\n\n"
+                
+                # If completed or failed, send final event and stop
+                if progress_data["status"] in ["completed", "failed"]:
+                    yield f"data: {json.dumps({'status': 'done'})}\n\n"
+                    break
+            else:
+                # Send initial waiting state
+                yield f"data: {json.dumps({'status': 'waiting', 'progress': 0, 'message': 'Initializing...'})}\n\n"
+            
+            await asyncio.sleep(0.5)  # Update every 500ms
+    
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/plain",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "Access-Control-Allow-Origin": "*",
+        }
+    )
+
+
 @app.post("/api/index/github")
 async def index_github(body: GitHubIndexRequest):
-    """Clone a GitHub repository and build a FAISS index."""
+    """Clone a GitHub repository and build a FAISS index with progress tracking."""
     index_id = body.index_id or str(uuid.uuid4())[:8]
+    
+    # Initialize progress
+    update_progress(index_id, "starting", 0, "Starting repository indexing...")
+    
     try:
         # Run in thread pool to avoid blocking the event loop
         loop = asyncio.get_event_loop()
+        # Pass progress callback to build_index
         meta = await loop.run_in_executor(
-            None, repo_agent.build_index, body.github_url, index_id
+            None, repo_agent.build_index_with_progress, body.github_url, index_id, True, update_progress
         )
+        
+        # Mark as completed
+        update_progress(index_id, "completed", 100, f"✅ Indexing complete! {meta.total_chunks} chunks created.")
+        
         return {"status": "indexed", "index_id": index_id, "meta": asdict(meta)}
     except Exception as exc:
+        # Mark as failed
+        update_progress(index_id, "failed", 0, f"❌ Indexing failed: {str(exc)}")
         raise HTTPException(status_code=500, detail=str(exc))
 
 
@@ -140,8 +207,9 @@ async def index_upload(
         repo_root = str(extracted[0]) if extracted else tmp_dir
 
         loop = asyncio.get_event_loop()
+        # Use fast_mode=True for better performance
         meta = await loop.run_in_executor(
-            None, repo_agent.build_index, repo_root, idx
+            None, repo_agent.build_index, repo_root, idx, True
         )
         return {"status": "indexed", "index_id": idx, "meta": asdict(meta)}
 
@@ -169,80 +237,110 @@ async def delete_index(index_id: str):
 # Vision endpoints
 # ═══════════════════════════════════════════════════════════════════════════
 
-@app.post("/api/vision/analyse")
-async def vision_analyse(body: VisionAnalyseRequest):
-    """
-    Run OCR on a single frame.
-    Returns grouped UI components instead of raw text regions.
-    """
-    try:
-        analysis = ocr_engine.analyse_frame(body.image_base64)
-        return {
-            "page_title": analysis.page_title,
-            "all_text": analysis.all_text,
-            "components": [
-                {
-                    "id": c.id,
-                    "type": c.type,
-                    "text": c.text,
-                    "x": round(c.x, 4),
-                    "y": round(c.y, 4),
-                    "width": round(c.width, 4),
-                    "height": round(c.height, 4),
-                    "confidence": c.confidence,
-                    "word_count": c.word_count,
-                }
-                for c in analysis.components
-            ],
-            "raw_word_count": analysis.raw_word_count,
-            "component_count": analysis.component_count,
-        }
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
-
-
 @app.post("/api/vision/query")
 async def vision_query(body: VisionQueryRequest):
     """
-    Full pipeline:
-      1. OCR the frame
-      2. Build contextual query from tap position
-      3. Search FAISS index
-      4. Ask LLM to explain retrieved code
-      5. Return structured result
+    New ROI-based pipeline:
+      1. Extract ROI from image using user-drawn box
+      2. Run dual Tesseract OCR (tight + expanded crops)
+      3. Build contextual query
+      4. Search FAISS index
+      5. Ask LLM to explain retrieved code
+      6. Return structured result
     """
     try:
-        # ── Step 1: OCR ────────────────────────────────────────────────
-        analysis = ocr_engine.analyse_frame(body.image_base64)
-
-        # ── Step 2: Build query ────────────────────────────────────────
-        query = ocr_engine.build_contextual_query(
-            analysis, body.tap_x, body.tap_y
+        # ── Step 1: ROI OCR Analysis ───────────────────────────────────────
+        roi_data = ocr_engine.analyse_roi(
+            body.image_base64,
+            body.box_x,
+            body.box_y,
+            body.box_width,
+            body.box_height
         )
-        tapped_component = ocr_engine.get_tap_component(analysis, body.tap_x, body.tap_y)
-
-        # ── Step 3: Vector search ──────────────────────────────────────
-        chunks = repo_agent.search(query, body.index_id, top_k=body.top_k)
+        
+        query = roi_data["query"]
+        
+        # ── Step 2: FAISS search ───────────────────────────────────────────
+        chunks = repo_agent.search(query, body.index_id, body.top_k)
+        
         if not chunks:
             return JSONResponse(status_code=200, content={
                 "query": query,
-                "tapped_text": tapped_component.text if tapped_component else "",
+                "selected_text": roi_data["selected_text"],
+                "context_text": roi_data["context_text"],
+                "ocr_warning": roi_data.get("ocr_quality", {}).get("warning"),
+                "chunks_retrieved": 0,
                 "result": None,
-                "message": "No relevant code found. Try tapping closer to a UI element.",
+                "message": (roi_data.get("ocr_quality", {}).get("warning") 
+                           or "No matching code found. "
+                              "Try selecting a different area."),
             })
 
-        # ── Step 4: LLM explanation ────────────────────────────────────
+        # ── Step 3: LLM explanation ────────────────────────────────────────
         loop = asyncio.get_event_loop()
         explanation = await loop.run_in_executor(
             None, llm_agent.explain_code, query, chunks
         )
 
-        # ── Step 5: Return ─────────────────────────────────────────────
+        # ── Step 4: Return ─────────────────────────────────────────────────
         return {
             "query": query,
-            "page_title": analysis.page_title,
-            "tapped_text": tapped_component.text if tapped_component else "",
-            "component_count": analysis.component_count,
+            "selected_text": roi_data["selected_text"],
+            "context_text": roi_data["context_text"],
+            "ocr_warning": roi_data.get("ocr_quality", {}).get("warning"),
+            "chunks_retrieved": len(chunks),
+            "result": {
+                "file_path": explanation.file_path,
+                "start_line": explanation.start_line,
+                "end_line": explanation.end_line,
+                "language": explanation.language,
+                "snippet": explanation.snippet,
+                "explanation": explanation.explanation,
+                "confidence": explanation.confidence,
+                "related_files": explanation.related_files,
+            },
+        }
+
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/search/text")
+async def search_text(body: TextSearchRequest):
+    """
+    Simplified text-based search endpoint.
+    Takes extracted text from frontend OCR and searches the repository.
+    """
+    try:
+        # Clean and validate the extracted text
+        query = body.extracted_text.strip()
+        if not query:
+            return JSONResponse(status_code=400, content={
+                "error": "No text provided for search"
+            })
+        
+        # Search the repository using the extracted text
+        chunks = repo_agent.search(query, body.index_id, top_k=body.top_k)
+        
+        if not chunks:
+            return JSONResponse(status_code=200, content={
+                "query": query,
+                "chunks_retrieved": 0,
+                "result": None,
+                "message": "No relevant code found for the extracted text.",
+            })
+
+        # Get LLM explanation
+        loop = asyncio.get_event_loop()
+        explanation = await loop.run_in_executor(
+            None, llm_agent.explain_code, query, chunks
+        )
+
+        # Return structured result
+        return {
+            "query": query,
             "chunks_retrieved": len(chunks),
             "result": {
                 "file_path": explanation.file_path,
@@ -260,3 +358,41 @@ async def vision_query(body: VisionQueryRequest):
         raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/ocr/extract")
+async def extract_text_from_image(body: OCRRequest):
+    """
+    Extract text from a cropped image using Tesseract OCR.
+    """
+    try:
+        # Remove data URI prefix if present
+        image_data = body.image_base64
+        if "," in image_data:
+            image_data = image_data.split(",", 1)[1]
+        
+        # Decode base64 image
+        image_bytes = base64.b64decode(image_data)
+        image = Image.open(io.BytesIO(image_bytes))
+        
+        # Convert to RGB if necessary
+        if image.mode != 'RGB':
+            image = image.convert('RGB')
+        
+        # Run Tesseract OCR with better configuration
+        extracted_text = pytesseract.image_to_string(
+            image, 
+            config='--psm 6 --oem 3 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 '
+        )
+        
+        # Clean the extracted text
+        cleaned_text = ' '.join(extracted_text.split())
+        
+        return {
+            "extracted_text": cleaned_text,
+            "success": True
+        }
+        
+    except Exception as exc:
+        print(f"OCR extraction error: {exc}")  # Debug logging
+        raise HTTPException(status_code=500, detail=f"OCR extraction failed: {str(exc)}")
